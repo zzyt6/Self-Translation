@@ -1,8 +1,8 @@
 {
     "manifest_version": 3,
     "name": "Self Translation",
-    "version": "1.0.0",
-    "description": "基于 LLM 的全能网页翻译助手。提供三种沉浸式模式：分屏对照 (Split)、原文替换 (Inline) 及智能中英双语 (Bilingual)。Code by zzyt6: https://github.com/zzyt6",
+    "version": "1.1.0",
+    "description": "基于 LLM 的全能网页翻译助手。支持常用语种快速切换、翻译历史记录、悬浮球优化、动态内容识别等功能。Code by zzyt6: https://github.com/zzyt6",
     "permissions": [
         "activeTab",
         "scripting",
