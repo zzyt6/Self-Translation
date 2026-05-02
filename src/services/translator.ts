@@ -4,7 +4,7 @@
  */
 
 import { LLMProvider, TextChunk, TranslatedChunk, PluginConfig } from '../shared/types'
-import { TranslationProvider, TranslateOptions, TranslateResult } from '../shared/provider'
+import { TranslationProvider, TranslateOptions } from '../shared/provider'
 import { DeepSeekProvider } from './deepseek'
 import { chunkArray, delay } from '../shared/utils'
 

@@ -14,6 +14,43 @@ interface TranslationCache {
     [url: string]: { [text: string]: string }
 }
 
+interface FloatingButtonPosition {
+    x: number
+    y: number
+}
+
+interface TranslationHistoryItem {
+    id: string
+    url: string
+    title: string
+    timestamp: number
+    targetLanguage: string
+    translateMode: 'split' | 'inline' | 'bilingual'
+    translatedCount: number
+}
+
+interface FloatingButtonConfig {
+    visible: boolean
+    position: FloatingButtonPosition
+    size: number
+    opacity: number
+    snapToEdge: boolean
+}
+
+enum TranslationSpeed {
+    SLOW = 'slow',
+    NORMAL = 'normal',
+    FAST = 'fast',
+    EXTREME = 'extreme',
+}
+
+const SpeedConfigMap: Record<TranslationSpeed, { concurrency: number; batchDelay: number }> = {
+    [TranslationSpeed.SLOW]: { concurrency: 1, batchDelay: 500 },
+    [TranslationSpeed.NORMAL]: { concurrency: 3, batchDelay: 200 },
+    [TranslationSpeed.FAST]: { concurrency: 5, batchDelay: 100 },
+    [TranslationSpeed.EXTREME]: { concurrency: 8, batchDelay: 50 },
+}
+
 interface PluginConfig {
     provider: string
     apiKeys: Record<string, string>
@@ -21,6 +58,10 @@ interface PluginConfig {
     concurrency: number
     enableCache: boolean
     translateMode: 'split' | 'inline' | 'bilingual'
+    translationSpeed: TranslationSpeed
+    enableBatchTranslation: boolean
+    enableDynamicContent: boolean
+    floatingButton: FloatingButtonConfig
 }
 
 const DEFAULT_CONFIG: PluginConfig = {
@@ -30,6 +71,16 @@ const DEFAULT_CONFIG: PluginConfig = {
     concurrency: 3,
     enableCache: true,
     translateMode: 'split',
+    translationSpeed: TranslationSpeed.NORMAL,
+    enableBatchTranslation: true,
+    enableDynamicContent: true,
+    floatingButton: {
+        visible: true,
+        position: { x: 20, y: 100 },
+        size: 52,
+        opacity: 1,
+        snapToEdge: true,
+    },
 }
 
 const MessageType = {
@@ -135,6 +186,9 @@ async function startSplitTranslation() {
         showNotification('✓ 翻译完成！', 'success')
         updateFloatingButtonState('done')  // 翻译完成
 
+        await saveTranslationHistory('split', config.targetLanguage, 0)
+        startDynamicContentObserver()
+
     } catch (error) {
         console.error('[LLM翻译] 错误:', error)
         showNotification(`失败: ${error instanceof Error ? error.message : '未知错误'}`, 'error')
@@ -175,6 +229,9 @@ async function startInlineTranslation() {
 
         showNotification('✓ 翻译完成！', 'success')
         updateFloatingButtonState('done')
+
+        await saveTranslationHistory('inline', config.targetLanguage, 0)
+        startDynamicContentObserver()
 
     } catch (error) {
         console.error('[LLM翻译] 错误:', error)
@@ -395,6 +452,8 @@ async function startBilingualTranslation() {
         if (success) {
             showNotification('✓ 双语对照翻译完成！', 'success')
             updateFloatingButtonState('done')
+            await saveTranslationHistory('bilingual', config.targetLanguage, 0)
+            startDynamicContentObserver()
         } else {
             // 如果没有翻译任何内容，重置状态
             isBilingualMode = false
@@ -975,40 +1034,97 @@ function collectTextNodes(root: Element, doc: Document): TextNode[] {
 }
 
 /**
+ * 带超时的 fetch 封装
+ */
+async function fetchWithTimeout(input: RequestInfo | URL, init?: RequestInit, timeoutMs: number = 30000): Promise<Response> {
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+
+    try {
+        const response = await fetch(input, {
+            ...init,
+            signal: controller.signal,
+        })
+        return response
+    } catch (error: any) {
+        if (error.name === 'AbortError') {
+            throw new Error('TRANSLATION_TIMEOUT')
+        }
+        if (error.message?.includes('Failed to fetch') || error.message?.includes('NetworkError')) {
+            throw new Error('NETWORK_ERROR')
+        }
+        throw error
+    } finally {
+        clearTimeout(timeoutId)
+    }
+}
+
+/**
  * 批量翻译
  */
 async function translateTexts(texts: string[], config: PluginConfig): Promise<string[]> {
     const apiKey = config.apiKeys[config.provider]
     const apiUrl = getAPIUrl(config.provider)
-    const targetLang = config.targetLanguage === 'zh-CN' ? '简体中文' : config.targetLanguage
+
+    const targetLangMap: Record<string, string> = {
+        'zh-CN': '简体中文',
+        'zh-TW': '繁体中文',
+        'ja': '日本語',
+        'ko': '한국어',
+        'en': 'English',
+    }
+    const targetLang = targetLangMap[config.targetLanguage] || config.targetLanguage
 
     const prompt = texts.map((text, i) => `${i}: ${text}`).join('\n')
 
-    const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-            model: 'deepseek-chat',
-            messages: [
-                { role: 'system', content: `翻译成${targetLang}。格式：每行 "序号: 翻译"。只输出翻译。` },
-                { role: 'user', content: prompt }
-            ],
-            temperature: 0.1,
-        }),
-    })
+    try {
+        const response = await fetchWithTimeout(apiUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+                model: 'deepseek-chat',
+                messages: [
+                    { role: 'system', content: `翻译成${targetLang}。格式：每行 "序号: 翻译"。只输出翻译。` },
+                    { role: 'user', content: prompt }
+                ],
+                temperature: 0.1,
+            }),
+        }, 30000)
 
-    if (!response.ok) throw new Error(`API 失败: ${response.status}`)
+        if (!response.ok) {
+            if (response.status === 401) {
+                throw new Error('INVALID_API_KEY')
+            } else if (response.status === 429) {
+                throw new Error('RATE_LIMITED')
+            } else {
+                throw new Error(`API_ERROR_${response.status}`)
+            }
+        }
 
-    const data = await response.json()
-    const content = data.choices?.[0]?.message?.content || ''
+        const data = await response.json()
+        const content = data.choices?.[0]?.message?.content || ''
 
-    return texts.map((originalText, index) => {
-        const match = content.match(new RegExp(`^${index}[：:\\s]+(.+)$`, 'm'))
-        return match ? match[1].trim() : originalText
-    })
+        return texts.map((originalText, index) => {
+            const match = content.match(new RegExp(`^${index}[：:\\s]+(.+)$`, 'm'))
+            return match ? match[1].trim() : originalText
+        })
+    } catch (error: any) {
+        if (error.message === 'TRANSLATION_TIMEOUT') {
+            showNotification('⏱️ 翻译超时，请检查网络后重试', 'error')
+        } else if (error.message === 'NETWORK_ERROR') {
+            showNotification('🌐 网络异常，请检查网络连接', 'error')
+        } else if (error.message === 'INVALID_API_KEY') {
+            showNotification('🔑 API Key 无效，请检查配置', 'error')
+        } else if (error.message === 'RATE_LIMITED') {
+            showNotification('⚠️ 请求过于频繁，请稍后再试', 'error')
+        } else {
+            console.error('[LLM翻译] API调用错误:', error)
+        }
+        throw error
+    }
 }
 
 function getAPIUrl(provider: string): string {
@@ -1018,6 +1134,97 @@ function getAPIUrl(provider: string): string {
         zhipu: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
     }
     return urls[provider] || urls.deepseek
+}
+
+// ============ 历史记录管理 ============
+
+const HISTORY_STORAGE_KEY = 'llm-translation-history'
+const MAX_HISTORY_ITEMS = 50
+
+async function saveTranslationHistory(
+    mode: 'split' | 'inline' | 'bilingual',
+    targetLanguage: string,
+    translatedCount: number
+): Promise<void> {
+    try {
+        const url = window.location.href
+        const title = document.title || '未命名页面'
+        const timestamp = Date.now()
+
+        const newItem: TranslationHistoryItem = {
+            id: `${timestamp}-${Math.random().toString(36).substring(2, 9)}`,
+            url,
+            title,
+            timestamp,
+            targetLanguage,
+            translateMode: mode,
+            translatedCount,
+        }
+
+        const storageData = await chrome.storage.local.get(HISTORY_STORAGE_KEY)
+        let history: TranslationHistoryItem[] = (storageData[HISTORY_STORAGE_KEY] as TranslationHistoryItem[]) || []
+
+        history = history.filter(item => item.url !== url)
+        history.unshift(newItem)
+
+        if (history.length > MAX_HISTORY_ITEMS) {
+            history = history.slice(0, MAX_HISTORY_ITEMS)
+        }
+
+        await chrome.storage.local.set({ [HISTORY_STORAGE_KEY]: history })
+        console.log('[LLM翻译] 历史记录已保存:', title)
+    } catch (error) {
+        console.error('[LLM翻译] 保存历史记录失败:', error)
+    }
+}
+
+// ============ 动态内容监听 (MutationObserver) ============
+
+let dynamicContentObserver: MutationObserver | null = null
+let dynamicContentTimeoutId: number | null = null
+const DYNAMIC_CONTENT_DELAY = 2000
+
+async function startDynamicContentObserver() {
+    if (dynamicContentObserver) return
+
+    const config = await getConfig()
+    if (!config.enableDynamicContent) return
+
+    const observer = new MutationObserver((_mutations) => {
+        if (dynamicContentTimeoutId) {
+            clearTimeout(dynamicContentTimeoutId)
+        }
+
+        dynamicContentTimeoutId = window.setTimeout(async () => {
+            if (!isTranslating && !isBilingualMode && !isInlineMode) return
+
+            const currentConfig = await getConfig()
+            if (!currentConfig.enableDynamicContent) return
+
+            console.log('[LLM翻译] 检测到动态内容变化（暂不自动重译）')
+        }, DYNAMIC_CONTENT_DELAY)
+    })
+
+    observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+    })
+
+    dynamicContentObserver = observer
+    console.log('[LLM翻译] 动态内容监听已启动')
+}
+
+function stopDynamicContentObserver() {
+    if (dynamicContentTimeoutId) {
+        clearTimeout(dynamicContentTimeoutId)
+        dynamicContentTimeoutId = null
+    }
+    if (dynamicContentObserver) {
+        dynamicContentObserver.disconnect()
+        dynamicContentObserver = null
+        console.log('[LLM翻译] 动态内容监听已停止')
+    }
 }
 
 // 封装 sendMessage 以处理上下文失效错误
@@ -1136,15 +1343,52 @@ let dragStartY = 0
 let btnStartX = 0
 let btnStartY = 0
 
-function createFloatingButton() {
-    // 避免重复创建
+const FLOATING_BUTTON_POSITION_KEY = 'llm-floating-btn-position'
+
+async function saveFloatingButtonPosition(position: FloatingButtonPosition): Promise<void> {
+    try {
+        await chrome.storage.local.set({ [FLOATING_BUTTON_POSITION_KEY]: position })
+    } catch (error) {
+        console.error('[LLM翻译] 保存浮动球位置失败:', error)
+    }
+}
+
+async function getFloatingButtonPosition(): Promise<FloatingButtonPosition | null> {
+    try {
+        const result = await chrome.storage.local.get(FLOATING_BUTTON_POSITION_KEY)
+        const position = result[FLOATING_BUTTON_POSITION_KEY]
+        if (position && typeof position === 'object' && 'x' in position && 'y' in position) {
+            return position as FloatingButtonPosition
+        }
+        return null
+    } catch (error) {
+        console.error('[LLM翻译] 获取浮动球位置失败:', error)
+        return null
+    }
+}
+
+function toggleFloatingButtonVisibility() {
+    if (!floatingBtn) return
+
+    const currentDisplay = floatingBtn.style.display
+    if (currentDisplay === 'none') {
+        floatingBtn.style.display = 'flex'
+    } else {
+        floatingBtn.style.display = 'none'
+    }
+}
+
+function createFloatingButtonFromConfig(config: PluginConfig) {
     if (floatingBtn || document.getElementById('llm-translate-fab')) return
+
+    if (!config.floatingButton.visible) {
+        console.log('[LLM翻译] 浮动球已配置为隐藏')
+        return
+    }
 
     floatingBtn = document.createElement('button')
     floatingBtn.id = 'llm-translate-fab'
 
-    // 初始内容：一个优雅的 "译" 字，或者 "AI 译"
-    // 使用衬线字体让它看起来更高级
     const iconContent = `
         <span style="font-family: 'Songti SC', 'SimSun', serif; font-size: 20px; font-weight: 700; margin-right: 2px;">译</span>
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.9;">
@@ -1152,16 +1396,17 @@ function createFloatingButton() {
         </svg>
     `
     floatingBtn.innerHTML = iconContent
-    floatingBtn.title = '点击开始 AI 翻译'
+    floatingBtn.title = '点击开始 AI 翻译 | 右键显示选项'
 
-    // 样式优化：毛玻璃 + 渐变 + 弥散阴影
+    const btnSize = config.floatingButton.size || 52
+    const opacity = config.floatingButton.opacity || 1
+    const position = config.floatingButton.position
+
     floatingBtn.style.cssText = `
         position: fixed;
-        bottom: 100px;
-        right: 20px;
-        width: 52px;
-        height: 52px;
-        border-radius: 26px; /* 圆形/胶囊 */
+        width: ${btnSize}px;
+        height: ${btnSize}px;
+        border-radius: ${btnSize / 2}px;
         border: 1px solid rgba(255, 255, 255, 0.2);
         background: linear-gradient(135deg, rgba(102, 126, 234, 0.9) 0%, rgba(118, 75, 162, 0.9) 100%);
         backdrop-filter: blur(8px);
@@ -1175,9 +1420,12 @@ function createFloatingButton() {
         transition: all 0.3s cubic-bezier(0.25, 0.8, 0.25, 1);
         user-select: none;
         font-family: system-ui, -apple-system, sans-serif;
+        opacity: ${opacity};
     `
 
-    // 悬停效果
+    floatingBtn.style.right = position.x + 'px'
+    floatingBtn.style.bottom = position.y + 'px'
+
     floatingBtn.onmouseenter = () => {
         if (floatingBtn && !isDragging) {
             floatingBtn.style.transform = 'translateY(-2px) scale(1.05)'
@@ -1191,7 +1439,6 @@ function createFloatingButton() {
         }
     }
 
-    // 拖拽功能 (逻辑保持不变)
     floatingBtn.onmousedown = (e: MouseEvent) => {
         if (!floatingBtn) return
         isDragging = false
@@ -1203,7 +1450,7 @@ function createFloatingButton() {
         btnStartY = rect.top
 
         floatingBtn.style.cursor = 'grabbing'
-        floatingBtn.style.transform = 'scale(0.95)' // 按下反馈
+        floatingBtn.style.transform = 'scale(0.95)'
 
         const onMouseMove = (moveEvent: MouseEvent) => {
             const dx = moveEvent.clientX - dragStartX
@@ -1216,10 +1463,10 @@ function createFloatingButton() {
             if (isDragging && floatingBtn) {
                 let newX = btnStartX + dx
                 let newY = btnStartY + dy
-                const maxX = window.innerWidth - 56
-                const maxY = window.innerHeight - 56
-                newX = Math.max(0, Math.min(newX, maxX))
-                newY = Math.max(0, Math.min(newY, maxY))
+                const maxX = window.innerWidth - btnSize - 4
+                const maxY = window.innerHeight - btnSize - 4
+                newX = Math.max(4, Math.min(newX, maxX))
+                newY = Math.max(4, Math.min(newY, maxY))
 
                 floatingBtn.style.right = 'auto'
                 floatingBtn.style.bottom = 'auto'
@@ -1233,11 +1480,19 @@ function createFloatingButton() {
             if (floatingBtn) {
                 floatingBtn.style.cursor = 'grab'
                 floatingBtn.style.transform = 'translateY(0) scale(1)'
-                // 恢复 transition
                 floatingBtn.style.transition = 'all 0.3s cubic-bezier(0.25, 0.8, 0.25, 1)'
             }
             document.removeEventListener('mousemove', onMouseMove)
             document.removeEventListener('mouseup', onMouseUp)
+
+            if (isDragging && floatingBtn) {
+                const rect = floatingBtn.getBoundingClientRect()
+                const newPosition: FloatingButtonPosition = {
+                    x: window.innerWidth - rect.right,
+                    y: window.innerHeight - rect.bottom,
+                }
+                saveFloatingButtonPosition(newPosition)
+            }
 
             if (!isDragging) {
                 handleButtonClick()
@@ -1249,13 +1504,118 @@ function createFloatingButton() {
         e.preventDefault()
     }
 
-    // 禁用默认点击（由 mouseup 处理）
+    floatingBtn.oncontextmenu = (e: MouseEvent) => {
+        e.preventDefault()
+        showFloatingButtonContextMenu(e.clientX, e.clientY)
+    }
+
     floatingBtn.onclick = (e) => {
         e.preventDefault()
     }
 
     document.body.appendChild(floatingBtn)
     console.log('[LLM翻译] 浮动按钮已创建')
+}
+
+let contextMenuElement: HTMLDivElement | null = null
+
+function showFloatingButtonContextMenu(x: number, y: number) {
+    if (contextMenuElement) {
+        contextMenuElement.remove()
+    }
+
+    const menu = document.createElement('div')
+    menu.className = 'llm-fab-context-menu'
+    menu.style.cssText = `
+        position: fixed;
+        top: ${y}px;
+        left: ${x}px;
+        background: rgba(30, 41, 59, 0.95);
+        backdrop-filter: blur(10px);
+        border-radius: 12px;
+        padding: 8px 0;
+        z-index: 2147483647;
+        min-width: 160px;
+        box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+    `
+
+    const menuItems = [
+        { label: '🔍 隐藏悬浮球', action: () => { hideFloatingButtonPermanently(); closeMenu() } },
+        { label: '🔄 恢复默认位置', action: () => { resetFloatingButtonPosition(); closeMenu() } },
+    ]
+
+    menuItems.forEach(item => {
+        const menuItem = document.createElement('div')
+        menuItem.style.cssText = `
+            padding: 10px 16px;
+            cursor: pointer;
+            color: #e2e8f0;
+            font-size: 14px;
+            font-family: system-ui, -apple-system, sans-serif;
+            transition: background 0.15s;
+        `
+        menuItem.textContent = item.label
+        menuItem.onmouseenter = () => {
+            menuItem.style.background = 'rgba(102, 126, 234, 0.2)'
+        }
+        menuItem.onmouseleave = () => {
+            menuItem.style.background = 'transparent'
+        }
+        menuItem.onclick = item.action
+        menu.appendChild(menuItem)
+    })
+
+    document.body.appendChild(menu)
+    contextMenuElement = menu
+
+    const closeMenu = () => {
+        if (contextMenuElement) {
+            contextMenuElement.remove()
+            contextMenuElement = null
+        }
+        document.removeEventListener('click', outsideClickHandler)
+    }
+
+    const outsideClickHandler = (e: MouseEvent) => {
+        if (!menu.contains(e.target as Node)) {
+            closeMenu()
+        }
+    }
+
+    setTimeout(() => {
+        document.addEventListener('click', outsideClickHandler, { once: true })
+    }, 0)
+}
+
+async function hideFloatingButtonPermanently() {
+    try {
+        const config = await getConfig()
+        config.floatingButton.visible = false
+        await chrome.storage.local.set({ pluginConfig: config })
+        if (floatingBtn) {
+            floatingBtn.style.display = 'none'
+        }
+        showNotification('悬浮球已隐藏，可在设置中重新显示', 'info')
+    } catch (error) {
+        console.error('[LLM翻译] 隐藏浮动球失败:', error)
+    }
+}
+
+async function resetFloatingButtonPosition() {
+    try {
+        await chrome.storage.local.remove(FLOATING_BUTTON_POSITION_KEY)
+        if (floatingBtn) {
+            floatingBtn.remove()
+            floatingBtn = null
+        }
+        const config = await getConfig()
+        config.floatingButton.position = { x: 20, y: 100 }
+        createFloatingButtonFromConfig(config)
+        showNotification('悬浮球位置已恢复默认', 'success')
+    } catch (error) {
+        console.error('[LLM翻译] 重置浮动球位置失败:', error)
+    }
 }
 
 function handleButtonClick() {
@@ -1290,7 +1650,6 @@ function updateFloatingButtonState(state: 'idle' | 'translating' | 'done') {
         case 'translating':
             floatingBtn.style.background = 'linear-gradient(135deg, #a18cd1 0%, #fbc2eb 100%)'
             floatingBtn.style.width = '52px'
-            // 使用 SVG 内部动画 (SMIL)，无需依赖外部 CSS，兼容性最强
             floatingBtn.innerHTML = `
                 <svg width="24" height="24" viewBox="0 0 50 50" xmlns="http://www.w3.org/2000/svg">
                     <circle cx="25" cy="25" r="20" fill="none" stroke="white" stroke-width="5" stroke-linecap="round" stroke-dasharray="80, 200">
@@ -1309,8 +1668,7 @@ function updateFloatingButtonState(state: 'idle' | 'translating' | 'done') {
             break
 
         case 'done':
-            // 变成长条形，显示 "还原"
-            floatingBtn.style.background = 'linear-gradient(135deg, #43e97b 0%, #38f9d7 100%)' // 清新的绿色
+            floatingBtn.style.background = 'linear-gradient(135deg, #43e97b 0%, #38f9d7 100%)'
             floatingBtn.style.width = 'auto'
             floatingBtn.style.padding = '0 16px'
             floatingBtn.style.borderRadius = '26px'
@@ -1321,24 +1679,22 @@ function updateFloatingButtonState(state: 'idle' | 'translating' | 'done') {
             floatingBtn.title = '点击恢复原文'
             break
 
-        default: // idle
+        default:
             floatingBtn.style.background = 'linear-gradient(135deg, rgba(102, 126, 234, 0.95) 0%, rgba(118, 75, 162, 0.95) 100%)'
             floatingBtn.style.width = '52px'
             floatingBtn.style.height = '52px'
             floatingBtn.style.padding = '0'
             floatingBtn.style.borderRadius = '26px'
-            // 恢复那个帅气的 "译 + 星星"
             floatingBtn.innerHTML = `
                 <span style="font-family: 'Songti SC', 'SimSun', serif; font-size: 20px; font-weight: 700; margin-right: 2px;">译</span>
                 <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.9;">
                     <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1-1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>
                 </svg>
             `
-            floatingBtn.title = '点击开始 AI 翻译'
+            floatingBtn.title = '点击开始 AI 翻译 | 右键显示选项'
     }
 }
 
-// 添加 CSS 动画
 function injectStyles() {
     if (document.getElementById('llm-translate-styles')) return
 
@@ -1353,18 +1709,24 @@ function injectStyles() {
     document.head.appendChild(style)
 }
 
-// 页面加载完成后创建浮动按钮
-function initFloatingButton() {
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', () => {
-            injectStyles()
-            createFloatingButton()
-        })
-    } else {
+async function initFloatingButton() {
+    const config = await getConfig()
+
+    const savedPosition = await getFloatingButtonPosition()
+    if (savedPosition) {
+        config.floatingButton.position = savedPosition
+    }
+
+    const init = () => {
         injectStyles()
-        createFloatingButton()
+        createFloatingButtonFromConfig(config)
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init)
+    } else {
+        init()
     }
 }
 
-// 自动初始化
 initFloatingButton()
