@@ -1262,15 +1262,37 @@ async function sendMessage(message: any): Promise<any> {
 
 async function getConfig(): Promise<PluginConfig> {
     try {
-        // 优先从 storage 读取
         const storageData = await chrome.storage.local.get('pluginConfig')
         if (storageData.pluginConfig) {
-            return { ...DEFAULT_CONFIG, ...storageData.pluginConfig }
+            const savedConfig = storageData.pluginConfig as Partial<PluginConfig>
+            return {
+                ...DEFAULT_CONFIG,
+                ...savedConfig,
+                floatingButton: savedConfig.floatingButton 
+                    ? { ...DEFAULT_CONFIG.floatingButton, ...savedConfig.floatingButton }
+                    : DEFAULT_CONFIG.floatingButton,
+                translationSpeed: savedConfig.translationSpeed || DEFAULT_CONFIG.translationSpeed,
+                enableBatchTranslation: savedConfig.enableBatchTranslation !== undefined 
+                    ? savedConfig.enableBatchTranslation 
+                    : DEFAULT_CONFIG.enableBatchTranslation,
+                enableDynamicContent: savedConfig.enableDynamicContent !== undefined 
+                    ? savedConfig.enableDynamicContent 
+                    : DEFAULT_CONFIG.enableDynamicContent,
+            }
         }
 
-        // 备选：请求 background
         const response = await sendMessage({ type: MessageType.GET_CONFIG })
-        return response || DEFAULT_CONFIG
+        if (response) {
+            const respConfig = response as Partial<PluginConfig>
+            return {
+                ...DEFAULT_CONFIG,
+                ...respConfig,
+                floatingButton: respConfig.floatingButton 
+                    ? { ...DEFAULT_CONFIG.floatingButton, ...respConfig.floatingButton }
+                    : DEFAULT_CONFIG.floatingButton,
+            }
+        }
+        return DEFAULT_CONFIG
     } catch (error) {
         console.warn('获取配置失败，使用默认配置:', error)
         return DEFAULT_CONFIG

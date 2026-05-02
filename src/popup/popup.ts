@@ -88,14 +88,35 @@ async function loadConfig() {
     try {
         const result = await chrome.storage.local.get('pluginConfig')
         if (result.pluginConfig) {
-            state.currentConfig = { ...DEFAULT_EXTENDED_CONFIG, ...result.pluginConfig }
+            const savedConfig = result.pluginConfig as Partial<ExtendedPluginConfig>
+            state.currentConfig = {
+                ...DEFAULT_EXTENDED_CONFIG,
+                ...savedConfig,
+                floatingButton: savedConfig.floatingButton
+                    ? { ...DEFAULT_EXTENDED_CONFIG.floatingButton, ...savedConfig.floatingButton }
+                    : DEFAULT_EXTENDED_CONFIG.floatingButton,
+                translationSpeed: savedConfig.translationSpeed || DEFAULT_EXTENDED_CONFIG.translationSpeed,
+                enableBatchTranslation: savedConfig.enableBatchTranslation !== undefined
+                    ? savedConfig.enableBatchTranslation
+                    : DEFAULT_EXTENDED_CONFIG.enableBatchTranslation,
+                enableDynamicContent: savedConfig.enableDynamicContent !== undefined
+                    ? savedConfig.enableDynamicContent
+                    : DEFAULT_EXTENDED_CONFIG.enableDynamicContent,
+            }
         } else {
             const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
             if (tab?.id) {
                 try {
                     const response = await chrome.tabs.sendMessage(tab.id, { type: MessageType.GET_CONFIG })
                     if (response) {
-                        state.currentConfig = { ...DEFAULT_EXTENDED_CONFIG, ...response }
+                        const respConfig = response as Partial<ExtendedPluginConfig>
+                        state.currentConfig = {
+                            ...DEFAULT_EXTENDED_CONFIG,
+                            ...respConfig,
+                            floatingButton: respConfig.floatingButton
+                                ? { ...DEFAULT_EXTENDED_CONFIG.floatingButton, ...respConfig.floatingButton }
+                                : DEFAULT_EXTENDED_CONFIG.floatingButton,
+                        }
                     }
                 } catch (e) {
                     console.log('Content script not ready')
