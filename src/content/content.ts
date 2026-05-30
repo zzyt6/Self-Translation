@@ -21,6 +21,8 @@ interface PluginConfig {
     concurrency: number
     enableCache: boolean
     translateMode: 'split' | 'inline' | 'bilingual'
+    fontSize: string
+    fontColor: string
 }
 
 const DEFAULT_CONFIG: PluginConfig = {
@@ -30,6 +32,8 @@ const DEFAULT_CONFIG: PluginConfig = {
     concurrency: 3,
     enableCache: true,
     translateMode: 'split',
+    fontSize: '16',
+    fontColor: '#333333',
 }
 
 const MessageType = {
@@ -190,12 +194,16 @@ async function startInlineTranslation() {
  */
 async function translateInline(config: PluginConfig) {
     const currentURL = window.location.href
+    const cacheKey = `${currentURL}|${config.targetLanguage}`
+
+    // 注入翻译字体样式
+    injectFontStyles(document, config)
 
     // 初始化缓存
-    if (!translationCache[currentURL]) {
-        translationCache[currentURL] = {}
+    if (!translationCache[cacheKey]) {
+        translationCache[cacheKey] = {}
     }
-    const cache = translationCache[currentURL]
+    const cache = translationCache[cacheKey]
 
     // 收集文本节点（使用当前 document）
     const textNodes = collectTextNodes(document.body, document)
@@ -414,12 +422,13 @@ async function startBilingualTranslation() {
 
 async function translateBilingual(config: PluginConfig): Promise<boolean> {
     const currentURL = window.location.href
+    const cacheKey = `${currentURL}|${config.targetLanguage}`
 
     // 初始化缓存
-    if (!translationCache[currentURL]) {
-        translationCache[currentURL] = {}
+    if (!translationCache[cacheKey]) {
+        translationCache[cacheKey] = {}
     }
-    const cache = translationCache[currentURL]
+    const cache = translationCache[cacheKey]
     // 1. 收集块级元素
     const blocks = collectTranslatableBlocks(document.body)
     console.log(`[LLM翻译] 双语翻译(Block模式)：收集到 ${blocks.length} 个块级元素`)
@@ -447,8 +456,8 @@ async function translateBilingual(config: PluginConfig): Promise<boolean> {
         transDiv.style.display = 'block'
         transDiv.style.marginTop = '6px'
         transDiv.style.marginBottom = '8px'
-        transDiv.style.color = '#595959'
-        transDiv.style.fontSize = '14px'
+        transDiv.style.color = config.fontColor
+        transDiv.style.fontSize = config.fontSize + 'px'
         transDiv.style.lineHeight = '1.6'
         transDiv.style.fontWeight = 'normal'
         transDiv.style.padding = '6px 10px'
@@ -463,7 +472,7 @@ async function translateBilingual(config: PluginConfig): Promise<boolean> {
         if (/^H[1-6]$/.test(targetBlock.tagName)) {
             transDiv.style.marginTop = '8px'
             transDiv.style.fontWeight = 'bold'
-            transDiv.style.fontSize = '15px'
+            transDiv.style.fontSize = `calc(${config.fontSize}px + 2px)`
         }
 
         targetBlock.appendChild(transDiv)
@@ -550,6 +559,7 @@ function restoreBilingualPage() {
  * 恢复原网页翻译
  */
 function restoreInlinePage() {
+    removeFontStyles(document)
     // 恢复所有原始文本
     originalTexts.forEach((originalText, node) => {
         if (node.parentNode) {
@@ -783,14 +793,18 @@ async function translateRightPane(config: PluginConfig) {
 
     const doc = rightIframe.contentDocument
     const currentURL = window.location.href
+    const cacheKey = `${currentURL}|${config.targetLanguage}`
+
+    // 注入翻译字体样式到右侧 iframe
+    injectFontStyles(doc, config)
 
     console.log('[LLM翻译] 开始翻译:', currentURL)
 
     // 初始化缓存
-    if (!translationCache[currentURL]) {
-        translationCache[currentURL] = {}
+    if (!translationCache[cacheKey]) {
+        translationCache[cacheKey] = {}
     }
-    const cache = translationCache[currentURL]
+    const cache = translationCache[cacheKey]
 
     // 收集文本节点
     const textNodes = collectTextNodes(doc.body, doc)
@@ -980,7 +994,7 @@ function collectTextNodes(root: Element, doc: Document): TextNode[] {
 async function translateTexts(texts: string[], config: PluginConfig): Promise<string[]> {
     const apiKey = config.apiKeys[config.provider]
     const apiUrl = getAPIUrl(config.provider)
-    const targetLang = config.targetLanguage === 'zh-CN' ? '简体中文' : config.targetLanguage
+    const targetLang = LANG_NAMES[config.targetLanguage] || config.targetLanguage
 
     const prompt = texts.map((text, i) => `${i}: ${text}`).join('\n')
 
@@ -991,12 +1005,13 @@ async function translateTexts(texts: string[], config: PluginConfig): Promise<st
             'Authorization': `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-            model: 'deepseek-chat',
+            model: 'deepseek-v4-flash',
             messages: [
-                { role: 'system', content: `翻译成${targetLang}。格式：每行 "序号: 翻译"。只输出翻译。` },
+                { role: 'system', content: `Translate into ${targetLang}. Format each line as "number: translation". Output only translations.` },
                 { role: 'user', content: prompt }
             ],
             temperature: 0.1,
+            thinking: { type: 'disabled' },
         }),
     })
 
@@ -1009,6 +1024,13 @@ async function translateTexts(texts: string[], config: PluginConfig): Promise<st
         const match = content.match(new RegExp(`^${index}[：:\\s]+(.+)$`, 'm'))
         return match ? match[1].trim() : originalText
     })
+}
+
+const LANG_NAMES: Record<string, string> = {
+    'zh-CN': 'Simplified Chinese',
+    'zh-TW': 'Traditional Chinese',
+    'en': 'English',
+    'ja': 'Japanese',
 }
 
 function getAPIUrl(provider: string): string {
@@ -1351,6 +1373,28 @@ function injectStyles() {
         }
     `
     document.head.appendChild(style)
+}
+
+/**
+ * 注入翻译字体样式到指定文档
+ */
+function injectFontStyles(doc: Document, config: PluginConfig) {
+    const styleId = 'llm-font-styles'
+    let style = doc.getElementById(styleId) as HTMLStyleElement
+    if (!style) {
+        style = doc.createElement('style')
+        style.id = styleId
+        doc.head.appendChild(style)
+    }
+    style.textContent = `body{font-size:${config.fontSize}px!important;color:${config.fontColor}!important}`
+}
+
+/**
+ * 移除翻译字体样式
+ */
+function removeFontStyles(doc: Document) {
+    const style = doc.getElementById('llm-font-styles')
+    if (style) style.remove()
 }
 
 // 页面加载完成后创建浮动按钮

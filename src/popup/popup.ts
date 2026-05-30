@@ -10,8 +10,12 @@ const state: { currentConfig: PluginConfig; isSaving: boolean } = {
 const elements = {
     modeRadios: () => document.querySelectorAll('input[name="translateMode"]') as NodeListOf<HTMLInputElement>,
     providerSelect: () => document.getElementById('provider') as HTMLSelectElement,
+
+    targetLanguageSelect: () => document.getElementById('targetLanguage') as HTMLSelectElement,
     apiKeyInput: () => document.getElementById('apiKey') as HTMLInputElement,
     concurrencyInput: () => document.getElementById('concurrency') as HTMLInputElement,
+    fontSizeInput: () => document.getElementById('fontSize') as HTMLInputElement,
+    fontColorInput: () => document.getElementById('fontColor') as HTMLInputElement,
     btnSave: () => document.getElementById('btn-save') as HTMLButtonElement,
     toggleApiVisibility: () => document.getElementById('toggleApiVisibility') as HTMLElement,
     toast: () => document.getElementById('toast') as HTMLElement
@@ -67,6 +71,12 @@ function updateUI() {
         providerSelect.value = currentConfig.provider
     }
 
+    // 设置目标语言
+    const targetLanguageSelect = elements.targetLanguageSelect()
+    if (targetLanguageSelect) {
+        targetLanguageSelect.value = currentConfig.targetLanguage
+    }
+
     // 设置 API Key
     const apiKeyInput = elements.apiKeyInput()
     if (apiKeyInput) {
@@ -77,6 +87,18 @@ function updateUI() {
     const concurrencyInput = elements.concurrencyInput()
     if (concurrencyInput) {
         concurrencyInput.value = String(currentConfig.concurrency)
+    }
+
+    // 设置字体大小
+    const fontSizeInput = elements.fontSizeInput()
+    if (fontSizeInput) {
+        fontSizeInput.value = currentConfig.fontSize || '16'
+    }
+
+    // 设置字体颜色
+    const fontColorInput = elements.fontColorInput()
+    if (fontColorInput) {
+        fontColorInput.value = currentConfig.fontColor || '#333333'
     }
 }
 
@@ -123,14 +145,20 @@ async function handleSaveConfig() {
         const translateMode = (modeRadio?.value || 'split') as 'split' | 'inline' | 'bilingual'
 
         const provider = elements.providerSelect().value as LLMProvider
+        const targetLanguage = elements.targetLanguageSelect().value
         const apiKey = elements.apiKeyInput().value.trim()
         const concurrency = parseInt(elements.concurrencyInput().value, 10) || 3
+        const fontSize = elements.fontSizeInput().value.trim()
+        const fontColor = elements.fontColorInput().value.trim()
 
         // 更新配置对象
         state.currentConfig.translateMode = translateMode
         state.currentConfig.provider = provider
+        state.currentConfig.targetLanguage = targetLanguage
         state.currentConfig.apiKeys[provider] = apiKey
         state.currentConfig.concurrency = concurrency
+        state.currentConfig.fontSize = fontSize || '16'
+        state.currentConfig.fontColor = fontColor || '#333333'
 
         // KEY CHANGE: 保存到本地存储
         await chrome.storage.local.set({ pluginConfig: state.currentConfig })
